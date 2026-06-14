@@ -1,8 +1,9 @@
 using CRUD.CommonLayer.Models;
 using CRUD.RepositoryLayer;
 using Microsoft.Extensions.Configuration;
-using OpenAI.Chat;
+using RestSharp;
 using System;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace CRUD.ServiceLayer
@@ -22,7 +23,7 @@ namespace CRUD.ServiceLayer
         {
             try
             {
-                // Generate SQL WHERE clause from natural language query using OpenAI
+                // Generate SQL WHERE clause from natural language query using Groq
                 string whereClause = await GenerateWhereClauseFromNaturalLanguage(request.NaturalLanguageQuery);
 
                 // Execute the generated query
@@ -44,10 +45,9 @@ namespace CRUD.ServiceLayer
         {
             try
             {
-                string apiKey = _configuration["OpenAI:ApiKey"];
-                string model = _configuration["OpenAI:Model"] ?? "gpt-3.5-turbo";
-
-                ChatClient client = new ChatClient(model, apiKey);
+                string apiKey = _configuration["Groq:ApiKey"];
+                string model = _configuration["Groq:Model"] ?? "mixtral-8x7b-32768";
+                string apiUrl = _configuration["Groq:ApiUrl"] ?? "https://api.groq.com/openai/v1/chat/completions";
 
                 string systemPrompt = @"You are an SQL query generator for a database table called 'CrudOperationTable' with columns: ID (int), UserName (nvarchar), Age (int).
 Convert natural language queries into SQL WHERE clauses only. 
@@ -60,15 +60,34 @@ For example:
 
 If the query has no filtering conditions, return an empty string.";
 
-                var messages = new ChatMessage[]
+                var client = new RestClient(apiUrl);
+                var request = new RestRequest("", Method.Post);
+                request.AddHeader("Authorization", $"Bearer {apiKey}");
+                request.AddHeader("Content-Type", "application/json");
+
+                var payload = new
                 {
-                    new UserChatMessage(systemPrompt + "\n\nUser query: " + naturalLanguageQuery)
+                    model = model,
+                    messages = new[]
+                    {
+                        new { role = "system", content = systemPrompt },
+                        new { role = "user", content = naturalLanguageQuery }
+                    },
+                    temperature = 0.7,
+                    max_tokens = 100
                 };
 
-                ChatCompletion completion = await client.CompleteChatAsync(messages);
+                request.AddJsonBody(payload);
 
-                string whereClause = completion.Content[0].Text.Trim();
-                
+                var response = await client.ExecuteAsync(request);
+
+                if (!response.IsSuccessful)
+                {
+                    throw new Exception($"Groq API Error: {response.StatusCode} - {response.Content}");
+                }
+
+                string whereClause = ExtractContentFromGroqResponse(response.Content);
+
                 // Remove 'WHERE' keyword if it was included
                 if (whereClause.StartsWith("WHERE ", StringComparison.OrdinalIgnoreCase))
                 {
@@ -80,6 +99,25 @@ If the query has no filtering conditions, return an empty string.";
             catch (Exception ex)
             {
                 throw new Exception($"Error generating SQL where clause: {ex.Message}");
+            }
+        }
+
+        private string ExtractContentFromGroqResponse(string jsonResponse)
+        {
+            try
+            {
+                using (JsonDocument doc = JsonDocument.Parse(jsonResponse))
+                {
+                    var root = doc.RootElement;
+                    var choices = root.GetProperty("choices");
+                    var message = choices[0].GetProperty("message");
+                    var content = message.GetProperty("content").GetString();
+                    return content?.Trim() ?? string.Empty;
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception($"Error parsing Groq response: {ex.Message}");
             }
         }
     }
